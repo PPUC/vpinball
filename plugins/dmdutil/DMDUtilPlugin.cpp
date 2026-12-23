@@ -15,6 +15,8 @@
 #include "plugins/LoggingPlugin.h"
 #include "plugins/PluginStrings.h"
 #include "pinmame/PinMAMEPlugin.h"
+#include "plugins/LedStripPlugin.h"
+#include "plugins/SerumPlugin.h"
 
 #pragma warning(push)
 #pragma warning(disable : 4251) // xxx needs dll-interface
@@ -40,6 +42,9 @@ static std::unique_ptr<CtrlItemConsumer<DisplaySrcId>> dmdSource;
 static std::unique_ptr<CtrlItemConsumer<ControllerDef>> controllers;
 static std::string romName;
 static std::unique_ptr<class DMDUtilDispatcher> dmdDispatcher;
+static unsigned int onLightEffectsId = 0;
+static unsigned int setLedStripId = 0;
+static unsigned int setLedEffectId = 0;
 
 MSGPI_BOOL_VAL_SETTING(zeDMDProp, "ZeDMD", "Enable ZeDMD", "Send the DMD to a ZeDMD display (USB serial, Wi-Fi or SPI)", true, false);
 MSGPI_STRING_VAL_SETTING(zeDMDDeviceFolderProp, "ZeDMDDevice", "ZeDMD Serial Port", "Serial port of the ZeDMD (empty = autodetect)", true, "", 1024);
@@ -48,6 +53,7 @@ MSGPI_INT_VAL_SETTING(zeDMDBrightnessFolderProp, "ZeDMDBrightness", "ZeDMD Brigh
 MSGPI_BOOL_VAL_SETTING(zeDMDWiFiEnabledProp, "ZeDMDWiFiEnabled", "ZeDMD over Wi-Fi", "Connect to the ZeDMD over Wi-Fi instead of USB", true, false);
 MSGPI_STRING_VAL_SETTING(zeDMDWiFiAddrFolderProp, "ZeDMDWiFiAddr", "ZeDMD Wi-Fi Address", "Network address of the Wi-Fi ZeDMD", true, "zedmd-wifi.local", 1024);
 MSGPI_BOOL_VAL_SETTING(zeDMDSPIEnabledProp, "ZeDMDSPIEnabled", "ZeDMD over SPI", "Connect to the ZeDMD over SPI instead of USB (e.g. Raspberry Pi)", true, false);
+MSGPI_BOOL_VAL_SETTING(zeDMDSPILedsOnlyProp, "ZeDMDSPILedsOnly", "ZeDMD SPI LEDs Only", "Use only the LED channels of a device on SPI that has no panels", true, false);
 MSGPI_INT_VAL_SETTING(zeDMDSPISpeedProp, "ZeDMDSPISpeed", "ZeDMD SPI Speed", "SPI clock speed, in Hz", true, 0, 100000000, 72000000);
 MSGPI_INT_VAL_SETTING(zeDMDSPIFramePauseProp, "ZeDMDSPIFramePause", "ZeDMD SPI Frame Pause", "Pause between two frames sent over SPI, in milliseconds", true, 0, 255, 2);
 MSGPI_INT_VAL_SETTING(zeDMDSPIWidthProp, "ZeDMDSPIWidth", "ZeDMD SPI Width", "Width of the ZeDMD panel connected over SPI, in pixels", true, 0, 1000, 128);
@@ -99,6 +105,9 @@ public:
       pConfig->SetZeDMDWiFiEnabled(zeDMDWiFiEnabledProp_Val);
       pConfig->SetZeDMDWiFiAddr(zeDMDWiFiAddrFolderProp_Get());
       pConfig->SetZeDMDSpiEnabled(zeDMDSPIEnabledProp_Val);
+#ifdef DMDUTIL_HAS_LED_STRIPS
+      pConfig->SetZeDMDSpiLedsOnly(zeDMDSPILedsOnlyProp_Val);
+#endif
       pConfig->SetZeDMDSpiSpeed(zeDMDSPISpeedProp_Val);
       pConfig->SetZeDMDSpiFramePause(zeDMDSPIFramePauseProp_Val);
       pConfig->SetZeDMDWidth(zeDMDSPIWidthProp_Val);
@@ -154,6 +163,55 @@ public:
       if (m_dumpThread.joinable())
          m_dumpThread.join();
    }
+
+#ifdef DMDUTIL_HAS_LED_STRIPS
+   // The speaker lights of a colorization, on the main thread. libdmdutil sends from a thread of its own.
+   void SetLightEffects(const SerumLightEffectsMsg& msg)
+   {
+      if (msg.isDefault != 0)
+         m_pDmd->ResetLightEffect();
+      for (int i = 0; i < SERUMPI_LIGHT_CHANNELS; i++)
+      {
+         if ((msg.channels & (1u << i)) == 0)
+            continue;
+         const SerumLightEffect& e = msg.effects[i];
+         m_pDmd->SetLightEffect(static_cast<uint8_t>(i), e.mode, e.speed, e.options, e.colors, static_cast<uint16_t>(std::min(e.durationMs, 0xFFFFu)), msg.isDefault != 0, e.brightness);
+      }
+   }
+
+   // The strips and effects of a host (LedStripPlugin.h), on the main thread as well. libdmdutil keeps them until its
+   // device is open.
+   void SetLedStrip(const LedStripMsg& msg)
+   {
+      if (msg.channel > 0xFF || msg.leds > 0xFFFF || msg.segmentCount > LEDSTRIPPI_MAX_SEGMENTS)
+      {
+         LOGE(std::format("LED strip on channel {} refused: {} LEDs, {} segments", msg.channel, msg.leds, msg.segmentCount));
+         return;
+      }
+      const uint8_t channel = static_cast<uint8_t>(msg.channel);
+      if (msg.leds == 0)
+      {
+         m_pDmd->ReleaseLedStrip(channel);
+         return;
+      }
+      uint16_t segments[LEDSTRIPPI_MAX_SEGMENTS][2] = {};
+      for (uint32_t i = 0; i < msg.segmentCount; i++)
+      {
+         segments[i][0] = static_cast<uint16_t>(std::min(msg.segments[i].first, 0xFFFFu));
+         segments[i][1] = static_cast<uint16_t>(std::min(msg.segments[i].last, 0xFFFFu));
+      }
+      if (!m_pDmd->SetLedStrip(channel, static_cast<uint16_t>(msg.leds), static_cast<uint16_t>(msg.ledType), static_cast<uint8_t>(std::min(msg.brightness, 255u)), segments,
+             static_cast<uint8_t>(msg.segmentCount)))
+         LOGE(std::format("LED strip on channel {} refused: {} LEDs, {} segments", msg.channel, msg.leds, msg.segmentCount));
+   }
+
+   void SetLedEffect(const LedStripEffectMsg& msg)
+   {
+      if (msg.channel <= 0xFF && msg.segment <= 0xFF)
+         m_pDmd->SetLedEffect(static_cast<uint8_t>(msg.channel), static_cast<uint8_t>(msg.segment), static_cast<uint8_t>(msg.mode), static_cast<uint16_t>(std::min(msg.speed, 0xFFFFu)),
+            static_cast<uint8_t>(msg.options), msg.colors);
+   }
+#endif
 
    void SetRomName(const std::string& name)
    {
@@ -380,6 +438,33 @@ static void SelectSource(std::vector<DisplaySrcId>& items)
    }
 }
 
+#ifdef DMDUTIL_HAS_LED_STRIPS
+static void MSGPIAPI OnLightEffects(const unsigned int, void*, void* msgData)
+{
+   const auto* msg = static_cast<const SerumLightEffectsMsg*>(msgData);
+   if (msg != nullptr && dmdDispatcher)
+      dmdDispatcher->SetLightEffects(*msg);
+}
+
+static void MSGPIAPI OnSetLedStrip(const unsigned int, void*, void* msgData)
+{
+   const auto* msg = static_cast<const LedStripMsg*>(msgData);
+   if (msg == nullptr || !(zeDMDSPIEnabledProp_Val || zeDMDSPILedsOnlyProp_Val))
+      return;
+   // A machine may have LED strips and no DMD that would have opened the devices
+   if (dmdDispatcher == nullptr)
+      dmdDispatcher = std::make_unique<DMDUtilDispatcher>();
+   dmdDispatcher->SetLedStrip(*msg);
+}
+
+static void MSGPIAPI OnSetLedEffect(const unsigned int, void*, void* msgData)
+{
+   const auto* msg = static_cast<const LedStripEffectMsg*>(msgData);
+   if (msg != nullptr && dmdDispatcher)
+      dmdDispatcher->SetLedEffect(*msg);
+}
+#endif
+
 static void UpdateRomName()
 {
    romName.clear();
@@ -421,6 +506,7 @@ MSGPI_EXPORT void MSGPIAPI DMDUtilPluginLoad(const uint32_t sessionId, const Msg
    msgApi->RegisterSetting(endpointId, &zeDMDWiFiEnabledProp);
    msgApi->RegisterSetting(endpointId, &zeDMDWiFiAddrFolderProp);
    msgApi->RegisterSetting(endpointId, &zeDMDSPIEnabledProp);
+   msgApi->RegisterSetting(endpointId, &zeDMDSPILedsOnlyProp);
    msgApi->RegisterSetting(endpointId, &zeDMDSPISpeedProp);
    msgApi->RegisterSetting(endpointId, &zeDMDSPIFramePauseProp);
    msgApi->RegisterSetting(endpointId, &zeDMDSPIWidthProp);
@@ -448,6 +534,15 @@ MSGPI_EXPORT void MSGPIAPI DMDUtilPluginLoad(const uint32_t sessionId, const Msg
    msgApi->RegisterSetting(endpointId, &dumpDMDRgb888Prop);
    msgApi->RegisterSetting(endpointId, &dumpDMDRawProp);
    msgApi->RegisterSetting(endpointId, &dumpPathProp);
+
+#ifdef DMDUTIL_HAS_LED_STRIPS
+   onLightEffectsId = msgApi->GetMsgID(SERUMPI_NAMESPACE, SERUMPI_EVT_ON_LIGHT_EFFECTS);
+   msgApi->SubscribeMsg(endpointId, onLightEffectsId, OnLightEffects, nullptr);
+   setLedStripId = msgApi->GetMsgID(LEDSTRIPPI_NAMESPACE, LEDSTRIPPI_MSG_SET_STRIP);
+   msgApi->SubscribeMsg(endpointId, setLedStripId, OnSetLedStrip, nullptr);
+   setLedEffectId = msgApi->GetMsgID(LEDSTRIPPI_NAMESPACE, LEDSTRIPPI_MSG_SET_EFFECT);
+   msgApi->SubscribeMsg(endpointId, setLedEffectId, OnSetLedEffect, nullptr);
+#endif
 
    dmdSource = std::make_unique<CtrlItemConsumer<DisplaySrcId>>(
       msgApi, endpointId, CTLPI_DISPLAY_GET_SRC_MSG, CTLPI_DISPLAY_ON_SRC_CHG_MSG,
@@ -480,6 +575,14 @@ MSGPI_EXPORT void MSGPIAPI DMDUtilPluginLoad(const uint32_t sessionId, const Msg
 
 MSGPI_EXPORT void MSGPIAPI DMDUtilPluginUnload()
 {
+#ifdef DMDUTIL_HAS_LED_STRIPS
+   msgApi->UnsubscribeMsg(setLedEffectId, OnSetLedEffect, nullptr);
+   msgApi->ReleaseMsgID(setLedEffectId);
+   msgApi->UnsubscribeMsg(setLedStripId, OnSetLedStrip, nullptr);
+   msgApi->ReleaseMsgID(setLedStripId);
+   msgApi->UnsubscribeMsg(onLightEffectsId, OnLightEffects, nullptr);
+   msgApi->ReleaseMsgID(onLightEffectsId);
+#endif
    dmdDispatcher = nullptr;
    controllers->Unsubscribe();
    controllers = nullptr;
